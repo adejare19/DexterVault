@@ -1,54 +1,136 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import "@openzeppelin/contracts/access/Ownable.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
-contract BaitVault is Ownable {
-    IERC20 public token;               // ERC20 token this vault accepts
-    bytes32 private secretHash;        // hashed secret code
-    address public securityWallet;     // where stolen attempts are sent
+    
+contract BaitVault is Ownable, ReentrancyGuard {
+    // --- Config ---
+    IERC20 public token;                  
+    address public securityWallet;        
+    bytes32 public secretHash;            
+
+    
+    address public relayer;                
+    bool public relayerOnlyWithdraw;       
+
+    // --- State ---
     mapping(address => bool) public whitelist;
 
-    constructor() Ownable(msg.sender) {
-        token = IERC20(0xFba1bc0E3d54D71Ba55da7C03c7f63D4641921B1); // your token
-        secretHash = 0x0a949a9cda868eecbc97200031117025ac29a05f09f447cfc572b59232f604e0; // your secret hash
-        securityWallet = 0x53e96C2bf6453Dc0F7d9e43D4B3AF93Aa1Bd1921;   // your security wallet
+    struct CommitInfo { uint256 amount; uint256 deadline; bool exists; }
+  
+    mapping(address => mapping(bytes32 => CommitInfo)) public commits;
+
+    // --- Events ---
+    event Whitelisted(address indexed account, bool allowed);
+    event SecretUpdated(bytes32 indexed newSecretHash);
+    event SecurityWalletUpdated(address indexed newWallet);
+    event RelayerUpdated(address indexed newRelayer, bool relayerOnlyWithdraw);
+    event Withdrawal(address indexed beneficiary, uint256 amount, bool toBeneficiary);
+    event CommitAdded(address indexed beneficiary, bytes32 indexed h, uint256 amount, uint256 deadline);
+
+    // --- Modifiers ---
+    modifier onlyRelayerIfEnabled() {
+        if (relayerOnlyWithdraw) {
+            require(msg.sender == relayer, "withdraw: only relayer");
+        }
+        _;
     }
 
-    // deposit tokens into the vault
-    function deposit(uint256 amount) external {
-        require(amount > 0, "amount must be > 0");
-        token.transferFrom(msg.sender, address(this), amount);
+    constructor(
+        IERC20 _token,
+        address _securityWallet,
+        bytes32 _secretHash,
+        address _owner
+    ) Ownable(_owner) {
+        require(address(_token) != address(0), "token=0");
+        require(_securityWallet != address(0), "securityWallet=0");
+        token = _token;
+        securityWallet = _securityWallet;
+        secretHash = _secretHash;
     }
 
-    // withdraw if whitelisted + correct secret
-    function withdraw(uint256 amount, string memory secret) external {
-        require(amount > 0, "amount must be > 0");
+    // --- Admin ---
 
-        if (whitelist[msg.sender] && keccak256(abi.encodePacked(secret)) == secretHash) {
-            // legit withdraw
-            token.transfer(msg.sender, amount);
-        } else {
-            // trap sprung! redirect to security wallet
-            token.transfer(securityWallet, amount);
+    function setWhitelist(address account, bool allowed) external onlyOwner {
+        whitelist[account] = allowed;
+        emit Whitelisted(account, allowed);
+    }
+
+    function setWhitelistBatch(address[] calldata accounts, bool allowed) external onlyOwner {
+        for (uint256 i = 0; i < accounts.length; i++) {
+            whitelist[accounts[i]] = allowed;
+            emit Whitelisted(accounts[i], allowed);
         }
     }
 
-    // owner can whitelist addresses
-    function whitelistUser(address user, bool status) external onlyOwner {
-        whitelist[user] = status;
-    }
-
-    // update secret (hashed)
     function updateSecret(bytes32 newSecretHash) external onlyOwner {
+        require(newSecretHash != bytes32(0), "secret=0");
         secretHash = newSecretHash;
+        emit SecretUpdated(newSecretHash);
     }
 
-    // emergency drain by owner
-    function emergencyDrain() external onlyOwner {
-        uint256 balance = token.balanceOf(address(this));
-        token.transfer(owner(), balance);
+    function updateSecurityWallet(address newWallet) external onlyOwner {
+        require(newWallet != address(0), "wallet=0");
+        securityWallet = newWallet;
+        emit SecurityWalletUpdated(newWallet);
+    }
+
+    function setRelayer(address _relayer, bool _relayerOnlyWithdraw) external onlyOwner {
+        relayer = _relayer;
+        relayerOnlyWithdraw = _relayerOnlyWithdraw;
+        emit RelayerUpdated(_relayer, _relayerOnlyWithdraw);
+    }
+
+   
+    function commitWithdraw(address beneficiary, bytes32 h, uint256 amount, uint256 deadline) external {
+        require(beneficiary != address(0), "beneficiary=0");
+        require(deadline > block.timestamp, "expired");
+        require(!commits[beneficiary][h].exists, "exists");
+        commits[beneficiary][h] = CommitInfo({amount: amount, deadline: deadline, exists: true});
+        emit CommitAdded(beneficiary, h, amount, deadline);
+    }
+
+   
+    function withdrawReveal(
+        address beneficiary,
+        string calldata secret,
+        uint256 amount,
+        uint256 deadline
+    ) external nonReentrant onlyRelayerIfEnabled {
+        require(beneficiary != address(0), "beneficiary=0");
+        require(deadline >= block.timestamp, "expired");
+
+        bytes32 h = keccak256(abi.encodePacked(secret, beneficiary, amount, deadline));
+        CommitInfo memory ci = commits[beneficiary][h];
+        require(ci.exists && ci.amount == amount && ci.deadline == deadline, "no commit");
+        delete commits[beneficiary][h];
+
+        bool ok = whitelist[beneficiary] && (keccak256(abi.encodePacked(secret)) == secretHash);
+        address to = ok ? beneficiary : securityWallet;
+        require(token.transfer(to, amount), "transfer failed");
+        emit Withdrawal(beneficiary, amount, ok);
+    }
+
+    
+    function withdrawPrivate(address beneficiary, string calldata secret, uint256 amount)
+        external
+        nonReentrant
+        onlyRelayerIfEnabled
+    {
+        require(beneficiary != address(0), "beneficiary=0");
+        require(amount > 0, "amount=0");
+        bool ok = whitelist[beneficiary] && (keccak256(abi.encodePacked(secret)) == secretHash);
+        address to = ok ? beneficiary : securityWallet;
+        require(token.transfer(to, amount), "transfer failed");
+        emit Withdrawal(beneficiary, amount, ok);
+    }
+
+    
+    function sweep(address _token, address to, uint256 amount) external onlyOwner {
+        require(to != address(0), "to=0");
+        require(IERC20(_token).transfer(to, amount), "sweep failed");
     }
 }
-

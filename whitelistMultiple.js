@@ -1,37 +1,47 @@
+require("dotenv").config();
+const { ethers } = require("ethers");
 const fs = require("fs");
-const Web3 = require("web3");
+const path = require("path");
 
-// === CONFIGURE YOUR RPC & WALLET ===
-const RPC_URL = "https://eth-hoodi.g.alchemy.com/v2/abKdlfrAH5SCZZBD8j-lOj98Y_9d9jCL"; 
-const PRIVATE_KEY = "d1a57b2975a9570383839f3ce40dc30d2a3681bb3544d0677ff19f521cf9918b";
+async function main() {
+  const RPC_URL = process.env.RPC_URL;
+  const PRIVATE_KEY = process.env.PRIVATE_KEY;
+  const VAULT_ADDRESS = process.env.VAULT_ADDRESS;
 
-// === CONTRACT DETAILS ===
-const VAULT_ADDRESS = "0x436534C110E87b76a2A9FF08db0B5676Ce0a8F6c"; // your deployed vault
-const ADDRESSES_TO_WHITELIST = [
-    "0x66c3fd6494DCf362afCa098b5496aF44FE793ccF",
-    "0xE1742a6cFF0139DdCEE87F024c755283B6A988Be",
-    "0xa5a7468bda6ffE54e7A9bf8e88CA196A506c7124"
-];
+  if (!RPC_URL || !PRIVATE_KEY || !VAULT_ADDRESS) {
+    throw new Error("Missing env vars: RPC_URL, PRIVATE_KEY, VAULT_ADDRESS");
+  }
 
-// Load the ABI
-const abi = JSON.parse(fs.readFileSync("./build/BaitVault_sol_BaitVault.abi", "utf8"));
+  const provider = new ethers.JsonRpcProvider(RPC_URL);
+  const wallet = new ethers.Wallet(PRIVATE_KEY, provider);
 
-// === WHITELIST FUNCTION ===
-async function whitelistMultiple() {
-    const web3 = new Web3(RPC_URL);
-    const account = web3.eth.accounts.privateKeyToAccount(PRIVATE_KEY);
-    web3.eth.accounts.wallet.add(account);
+  const artifactPath = path.join(__dirname, "build", "BaitVault.json");
+  const artifact = JSON.parse(fs.readFileSync(artifactPath, "utf8"));
+  const vault = new ethers.Contract(VAULT_ADDRESS, artifact.abi, wallet);
 
-    const vault = new web3.eth.Contract(abi, VAULT_ADDRESS);
+  // Load from file or define inline
+  const addresses = JSON.parse(fs.readFileSync(path.join(__dirname, "whitelist.json"), "utf8"));
 
-    for (let addr of ADDRESSES_TO_WHITELIST) {
-        console.log("Whitelisting address:", addr);
-        const tx = await vault.methods.whitelistUser(addr, true)
-            .send({ from: account.address, gas: 100000 });
-        console.log("✅ Whitelisted! Tx hash:", tx.transactionHash);
+  console.log(`Whitelisting ${addresses.length} addresses...`);
+  let success = 0, failed = 0;
+
+  for (const addr of addresses) {
+    try {
+      const tx = await vault.setWhitelist(addr, true);
+      console.log(`→ sent: ${addr} | tx: ${tx.hash}`);
+      const receipt = await tx.wait();
+      console.log(`   ✓ mined in block ${receipt.blockNumber}, gasUsed=${receipt.gasUsed.toString()}`);
+      success++;
+    } catch (err) {
+      console.error(`   ✗ failed: ${addr} | ${err?.message || err}`);
+      failed++;
     }
+  }
 
-    console.log("All addresses whitelisted!");
+  console.log(`Done. success=${success}, failed=${failed}`);
 }
 
-whitelistMultiple().catch(console.error);
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

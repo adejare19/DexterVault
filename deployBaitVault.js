@@ -1,29 +1,40 @@
+require("dotenv").config();
+const { ethers } = require("ethers");
 const fs = require("fs");
-const Web3 = require("web3");
+const path = require("path");
 
-// === CONFIGURE YOUR RPC & WALLET ===
-const RPC_URL = "https://eth-hoodi.g.alchemy.com/v2/abKdlfrAH5SCZZBD8j-lOj98Y_9d9jCL"; 
-const PRIVATE_KEY = "d1a57b2975a9570383839f3ce40dc30d2a3681bb3544d0677ff19f521cf9918b";
+async function main() {
+  const RPC_URL = process.env.RPC_URL;
+  const PRIVATE_KEY = process.env.PRIVATE_KEY;
+  const TOKEN_ADDRESS = process.env.TOKEN_ADDRESS;       
+  const SECURITY_WALLET = process.env.SECURITY_WALLET;  
+  const SECRET_HASH = process.env.SECRET_HASH;           
+  const OWNER_ADDRESS = process.env.OWNER_ADDRESS || undefined;
 
-// === CONTRACT BUILD FILES ===
-const abi = JSON.parse(fs.readFileSync("./build/BaitVault_sol_BaitVault.abi", "utf8"));
-const bytecode = fs.readFileSync("./build/BaitVault_sol_BaitVault.bin", "utf8");
+  if (!RPC_URL || !PRIVATE_KEY || !TOKEN_ADDRESS || !SECURITY_WALLET || !SECRET_HASH) {
+    throw new Error("Missing env vars: RPC_URL, PRIVATE_KEY, TOKEN_ADDRESS, SECURITY_WALLET, SECRET_HASH");
+  }
 
+  const provider = new ethers.JsonRpcProvider(RPC_URL);
+  const wallet = new ethers.Wallet(PRIVATE_KEY, provider);
 
-// === DEPLOY FUNCTION ===
-async function deploy() {
-    const web3 = new Web3(RPC_URL);
-    const account = web3.eth.accounts.privateKeyToAccount(PRIVATE_KEY);
-    web3.eth.accounts.wallet.add(account);
+  const artifactPath = path.join(__dirname, "build", "BaitVault.json");
+  const artifact = JSON.parse(fs.readFileSync(artifactPath, "utf8"));
+  const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode, wallet);
 
-    const contract = new web3.eth.Contract(abi);
+  const tx = await factory.deploy(
+    TOKEN_ADDRESS,
+    SECURITY_WALLET,
+    SECRET_HASH,
+    OWNER_ADDRESS || wallet.address
+  );
+  console.log("Deploy tx:", tx.deploymentTransaction().hash);
 
-    console.log("Deploying BaitVault contract...");
-    const deployed = await contract
-        .deploy({ data: "0x" + bytecode })
-        .send({ from: account.address, gas: 3000000 });
-
-    console.log("✅ BaitVault deployed at:", deployed.options.address);
+  const contract = await tx.waitForDeployment();
+  console.log("BaitVault deployed at:", await contract.getAddress());
 }
 
-deploy().catch(console.error);
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
